@@ -107,13 +107,13 @@ flowchart LR
     end
     KV["Key Vault\newa-c4c-*-credentials\newa-genai-hub-*-credentials"]
     C4C["SAP C4C OData API"]
-    SF["Snowflake: EWA.DRAFT_LOG\n(plain insert, not DLT)"]
+    PG["Postgres (existing open-webui DB)\nwebui.vx_ewa_draft_log"]
     LF["Langfuse\n(existing trace plumbing)"]
 
     CJ -- "reads secrets" --> KV
     CJ -- "query queue / thread / write draft / status patch" --> C4C
     CJ -- "internal call, same cluster" --> PIPE
-    CJ -- "1 row per run" --> SF
+    CJ -- "1 row per run" --> PG
     CJ -- "run trace" --> LF
 ```
 
@@ -122,7 +122,7 @@ flowchart LR
 - **Scheduling**: Helm CronJob per market (or one job iterating markets), mirrors the retention CronJob's `velux_*.yaml` template. Cadence starts as hourly; swapping to event-driven later (if C4C exposes change notifications) only changes the trigger, not the script body.
 - **Safety — same 3-gate convention as retention**: `enabled` (Helm, per market) / `suspend` (K8s) / `dryRun` (script), all default `true`. Flipping a market on/off is a Helm values change, not a data-repo PR.
 - **Secrets**: reuse the Key Vault secrets already provisioned for #209 (`ewa-c4c-*-credentials`, `ewa-genai-hub-*-credentials`) — just mounted into this CronJob instead of a Prefect block.
-- **Draft log**: plain `INSERT` into `EWA.DRAFT_LOG`, schema-agnostic via `search_path` (same trick used for the retention audit table) — a log write, not a DLT-managed load, so it carries none of the ingestion machinery it doesn't need.
+- **Draft log**: no Snowflake. Plain `INSERT` into the Postgres database open-webui already runs in AKS (`webui.vx_ewa_draft_log`), same schema-agnostic `search_path` trick as the retention audit table (`webui.vx_retention_audit`). Local, already-provisioned, no DLT/Snowflake dependency at all for this flow.
 - **Observability**: CronJob logs in the existing cluster logging; optional Langfuse trace per run via the plumbing the `ewa` pipe already emits traces through.
 - **Deploy lifecycle**: ships with `aia-open-webui` releases, but is its own CronJob/Helm template — a bad `nesso-prefect`/`reflect-ingestion` deploy can't touch it, and a bad change here can't touch bulk C4C ingestion. Directly answers the "shared blast radius" argument above.
 - **Ownership**: lives next to the pipe code the EWA/GenAI Hub team already owns — business-rule changes (routing, personas, status codes) are a PR in `aia-open-webui`, reviewed by that team, not a data-engineering PR touching schemachange/worker images.
