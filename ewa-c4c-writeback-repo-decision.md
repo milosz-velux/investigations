@@ -94,3 +94,35 @@ flowchart TD
 - Natural home: extend the existing **`ewa` OWUI pipe** (`aia-open-webui`, #5174) — it already owns GenAI Hub auth, personas, and the SP/ACL plumbing — with a small scheduled companion job, rather than invent a second stack. Alternative: a standalone minimal service (Azure Container App Job) with its own repo/CI, own Key Vault scope limited to EWA+C4C, own deploy cadence independent of data ingestion releases.
 - Either way: its own monitoring/kill-switch per market, owned by the team that owns EWA's business rules, with a deploy lifecycle decoupled from bulk C4C ingestion.
 - Open question to size this at the meeting: does it need an event-driven trigger (C4C webhook/change feed, if it exists) instead of polling, now that it's not inheriting Prefect's cron-by-default pattern.
+
+## Design: ship it as a `velux_plugins` operational script in `aia-open-webui`
+
+Reuses a pattern this exact repo already proved out for the retention-policy CronJob — operational script baked into the main image, Helm CronJob, 3-gate safety. No new stack, no new repo, and it never touches `nesso-prefect`/`reflect-ingestion`.
+
+```mermaid
+flowchart LR
+    subgraph AKS["aia-open-webui AKS deployment"]
+        CJ["CronJob: ewa-ticket-drafts\n(velux_plugins/scripts/ewa_ticket_drafts/)\nHelm: enabled / suspend flags"]
+        PIPE["'ewa' OWUI pipe\n(existing, #5174)"]
+    end
+    KV["Key Vault\newa-c4c-*-credentials\newa-genai-hub-*-credentials"]
+    C4C["SAP C4C OData API"]
+    SF["Snowflake: EWA.DRAFT_LOG\n(plain insert, not DLT)"]
+    LF["Langfuse\n(existing trace plumbing)"]
+
+    CJ -- "reads secrets" --> KV
+    CJ -- "query queue / thread / write draft / status patch" --> C4C
+    CJ -- "internal call, same cluster" --> PIPE
+    CJ -- "1 row per run" --> SF
+    CJ -- "run trace" --> LF
+```
+
+- **Script**: `velux_plugins/scripts/ewa_ticket_drafts/run.py`. Four calls only — query queue, read thread, write draft, patch status — a dedicated minimal C4C client, *not* a subclass of the ingestion-oriented `C4CClient`. No pagination/retry machinery it doesn't need.
+- **GenAI Hub call**: in-cluster call to the already-running `ewa` pipe — reuses its auth, personas, market config as-is; no second integration to GenAI Hub.
+- **Scheduling**: Helm CronJob per market (or one job iterating markets), mirrors the retention CronJob's `velux_*.yaml` template. Cadence starts as hourly; swapping to event-driven later (if C4C exposes change notifications) only changes the trigger, not the script body.
+- **Safety — same 3-gate convention as retention**: `enabled` (Helm, per market) / `suspend` (K8s) / `dryRun` (script), all default `true`. Flipping a market on/off is a Helm values change, not a data-repo PR.
+- **Secrets**: reuse the Key Vault secrets already provisioned for #209 (`ewa-c4c-*-credentials`, `ewa-genai-hub-*-credentials`) — just mounted into this CronJob instead of a Prefect block.
+- **Draft log**: plain `INSERT` into `EWA.DRAFT_LOG`, schema-agnostic via `search_path` (same trick used for the retention audit table) — a log write, not a DLT-managed load, so it carries none of the ingestion machinery it doesn't need.
+- **Observability**: CronJob logs in the existing cluster logging; optional Langfuse trace per run via the plumbing the `ewa` pipe already emits traces through.
+- **Deploy lifecycle**: ships with `aia-open-webui` releases, but is its own CronJob/Helm template — a bad `nesso-prefect`/`reflect-ingestion` deploy can't touch it, and a bad change here can't touch bulk C4C ingestion. Directly answers the "shared blast radius" argument above.
+- **Ownership**: lives next to the pipe code the EWA/GenAI Hub team already owns — business-rule changes (routing, personas, status codes) are a PR in `aia-open-webui`, reviewed by that team, not a data-engineering PR touching schemachange/worker images.
