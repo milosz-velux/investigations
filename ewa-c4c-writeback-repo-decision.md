@@ -23,48 +23,23 @@ Prep notes for "Reverse ETL / write-back repo decision" meeting, 2026-11-30.
 - Same failure mode ADR 0011 (publish-then-activate) already rejected for egress: operational-system logic bolted onto the EL stack because that's where the scheduler happens to be.
 - Candidate alternative: add the write-back step to the existing **`ewa` OWUI pipe** (#5174) — it already owns the GenAI Hub side of this loop. Open gap either way: something still has to poll/trigger per idle ticket.
 
-## Flow
+## Infra (current implementation)
 
 ```mermaid
-flowchart TD
-    subgraph PREFECT["INFRA: nesso-prefect / reflect-ingestion worker (hourly, per market, staggered)"]
-        A[Scheduled run starts]
-        C{Any tickets?}
-        E{"Last msg\nfrom customer?"}
-        Skip[Skip ticket]
-        G["Draft reply text"]
-        J{"Confirmed unsent?"}
-        K["Abort — no status change"]
-        Z[End run]
+flowchart LR
+    subgraph PREFECT["nesso-prefect / reflect-ingestion worker (AKS)"]
+        FLOW["sci_ewa_ticket_drafts\n5 deployments, one per market\nhourly, staggered :13/:23/:33/:43/:53"]
     end
 
-    subgraph C4C["INFRA: SAP C4C (OData API)"]
-        B["Query open tickets\n(status Open/Reopen + team)"]
-        D["Read email thread"]
-        H["Write draft\n(header → notes body → recipient)\nTransmissionStatusCode=1"]
-        I["Read back draft"]
-        L["PATCH status → Awaiting Approval (Y5)"]
-    end
+    KV["Key Vault\newa-c4c-*-credentials\newa-genai-hub-*-credentials"]
+    C4C["SAP C4C — OData API\nServiceRequestCollection / EMailCollection / EMailNotes"]
+    GENAI["GenAI Hub / OWUI\n'ewa' pipe (#5174)"]
+    SF["Snowflake\nSCI_DLT_RAW_&lt;ENV&gt;.EWA.DRAFT_LOG"]
 
-    subgraph GENAI["INFRA: GenAI Hub / OWUI ('ewa' pipe)"]
-        F["Call model 'ewa-&lt;market&gt;'\npersona + market + thread"]
-    end
-
-    subgraph SNOWFLAKE["INFRA: Snowflake"]
-        M["Write 1 row\nSCI_DLT_RAW_&lt;ENV&gt;.EWA.DRAFT_LOG"]
-    end
-
-    A --> B --> C
-    C -- no --> Z
-    C -- yes --> D --> E
-    E -- VELUX replied last --> Skip
-    E -- yes --> F --> G --> H --> I --> J
-    J -- no/sent --> K
-    J -- yes --> L
-    L --> M
-    Skip --> M
-    K --> M
-    M --> Z
+    FLOW -- "reads secrets" --> KV
+    FLOW -- "query queue + thread\nwrite draft\nPATCH status → Y5" --> C4C
+    FLOW -- "HTTP, model 'ewa-&lt;market&gt;'" --> GENAI
+    FLOW -- "1 row per processed ticket" --> SF
 ```
 
 - `Y5` (Awaiting Approval) drops the ticket from the queue filter next run — that's the idempotency, no separate dedupe table.
