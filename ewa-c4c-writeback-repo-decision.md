@@ -23,16 +23,6 @@ Prep notes for "Reverse ETL / write-back repo decision" meeting, 2026-11-30.
 - Same failure mode ADR 0011 (publish-then-activate) already rejected for egress: operational-system logic bolted onto the EL stack because that's where the scheduler happens to be.
 - Candidate alternative: add the write-back step to the existing **`ewa` OWUI pipe** (#5174) — it already owns the GenAI Hub side of this loop. Open gap either way: something still has to poll/trigger per idle ticket.
 
-## Arguments against (keep it in Prefect/reflect-ingestion)
-
-- **Ops already solved there**: Key Vault secrets, worker image, per-market deployment/schedule objects, monitoring the team already reads. A separate tool rebuilds all of that from zero.
-- **Client reuse**: `EwaC4CClient` in #209 subclasses the repo's existing `C4CClient` (auth, paging, retries, completeness checks) — one C4C integration surface, not two codebases independently talking to C4C.
-- **Precedent already accepted**: ADR 0008 already lets Prefect-driven integration users write to prod operational tables (C4C voice-assistant sync). Write-back isn't an unprecedented class here, it's the same pattern one hop further.
-- **Skill/team fit**: the people building this already work in nesso-prefect/reflect-ingestion; a new stack (Container App / Function + its own CI/secrets) is new surface to own and staff.
-- **Safety scaffolding reusable**: `dry_run`, `c4c_env` qa→prod gating, dev-guard — easier to inherit from existing integration-writer conventions than reinvent in a new tool.
-- **Shipping speed**: reusing working infra now vs. building new infra under the same deadline — revisit "right home" later once it's proven in prod.
-- **Volume may not stay trivial**: 5 markets hourly today; more markets/categories later is still "more of the same," which Prefect already scales/schedules for.
-
 ## Flow
 
 ```mermaid
@@ -86,3 +76,21 @@ flowchart TD
 - Is `#209` the sole live implementation now, or does the `nesso-prefect` branch need formal closure (mirrors #1294/#1299 → #176)?
 - Cross-country routing (#403) — was the 11-18 discussion held, outcome?
 - If pipe-based: who owns the scheduler/trigger piece — open either way.
+
+## Arguments against using Prefect for this at all
+
+- **Wrong workload shape.** Prefect/nesso-prefect is tuned for batch extracts — paginate, land, retry a record. This is one ticket → one LLM call → one write → one status flip. Request/response, not batch.
+- **Polling instead of reacting.** Hourly cron per market is a crude stand-in for "customer replied" — an event the flow has no way to react to directly. That's a trigger-design smell, not a scheduling detail.
+- **Wrong risk/retry model.** Prefect's retry story is built for "re-run a failed load, duplicates are fine, downstream dedupes." Here a bad retry can double-post to a live customer-facing system. The safety (`dry_run`, unsent read-back, status-flip gating) is being hand-built *inside* the flow specifically because the orchestrator's own guarantees don't fit — a sign this is the wrong orchestrator.
+- **Shared blast radius.** The write-back ships inside the same worker image / deploy pipeline as bulk C4C ingestion (worker chart bump 2.0.33→2.0.34 in #209). A bad ingestion deploy can take down ticket drafting, and vice versa — two unrelated failure domains welded together.
+- **Wrong ownership boundary.** Business rules that change often — routing (#403), personas, status codes — would live behind a data-engineering PR process (schemachange, worker image, Prefect deployment YAML) instead of with whoever owns the EWA business logic.
+- **Client reuse is a false economy.** `EwaC4CClient` subclassing the EL-oriented `C4CClient` bolts write permissions onto a client built and reviewed for safe reads — raises the blast radius of any ingestion-side bug touching write code by proximity, not by design.
+- **No natural kill switch.** Pausing/inspecting one market means editing a Prefect deployment in a data repo, not flipping a flag in a tool built for this use case with per-market visibility.
+
+## Proposed approach: a dedicated application
+
+- A small, purpose-built service owning the whole loop: trigger → read C4C → call GenAI Hub → write C4C → log. Not a data pipeline, not shoehorned into `reflect-ingestion`/`nesso-prefect`.
+- Maps directly onto the pattern the platform already accepted for egress (ADR 0011, publish-then-activate): a thin activation layer talks to the operational system; the data platform stays out of it. Boomi plays that role for CPQ/Snow Atlas — EWA needs its own equivalent since there's no iPaaS wired for C4C writes.
+- Natural home: extend the existing **`ewa` OWUI pipe** (`aia-open-webui`, #5174) — it already owns GenAI Hub auth, personas, and the SP/ACL plumbing — with a small scheduled companion job, rather than invent a second stack. Alternative: a standalone minimal service (Azure Container App Job) with its own repo/CI, own Key Vault scope limited to EWA+C4C, own deploy cadence independent of data ingestion releases.
+- Either way: its own monitoring/kill-switch per market, owned by the team that owns EWA's business rules, with a deploy lifecycle decoupled from bulk C4C ingestion.
+- Open question to size this at the meeting: does it need an event-driven trigger (C4C webhook/change feed, if it exists) instead of polling, now that it's not inheriting Prefect's cron-by-default pattern.
